@@ -1,10 +1,19 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# place_join.sh: join actions, background watcher and menu
+# place_join.sh: join actions, tiling, background watcher and menu
 
 SELF="$(readlink -f "$0")"
 DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
+
+JOIN_GAP=10     # seconds between joins when joining several packages
+MAX_PKGS=10     # maximum windows supported
+
+# Count packages in PKG (space separated)
+pkg_count() {
+	local arr=($PKG)
+	echo "${#arr[@]}"
+}
 
 # Build the deep link from PLACE_ID and LINK_CODE
 build_url() {
@@ -95,13 +104,50 @@ stop_watch() {
 	rm -f "$PID_FILE"
 	command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
 }
-
 toggle_watch() {
 	if watcher_pid >/dev/null; then
 		stop_watch
 	else
 		start_watch
 	fi
+}
+
+# Open and tile every package in PKG, join each one, then tile again
+join_all() {
+	if [ -z "$PLACE_ID" ]; then
+		echo "ตั้ง Place ID ก่อน (กด 1)"
+		return 1
+	fi
+	local pkgs=($PKG)
+	local count=${#pkgs[@]}
+	if [ "$count" -eq 0 ]; then
+		echo "ยังไม่มี package (กด 2)"
+		return 1
+	fi
+	if [ "$count" -gt "$MAX_PKGS" ]; then
+		echo "รองรับสูงสุด $MAX_PKGS จอ ตอนนี้ตั้งไว้ $count"
+		return 1
+	fi
+
+	if [ "$count" -ge 2 ]; then
+		log "1/3 เปิดและจัดตาราง $count จอ"
+		bash "$DIR/open_resize.sh" "$count" "${pkgs[@]}"
+	fi
+
+	log "2/3 ส่ง join ไป place $PLACE_ID ($count ตัว)"
+	local i=0 p
+	for p in "${pkgs[@]}"; do
+		join_place "$p"
+		i=$(( i + 1 ))
+		[ "$i" -lt "$count" ] && sleep "$JOIN_GAP"
+	done
+
+	if [ "$count" -ge 2 ]; then
+		log "3/3 จัดตารางใหม่หลังเข้าแมพ"
+		sleep 5
+		bash "$DIR/open_resize.sh" --retile "$count" "${pkgs[@]}"
+	fi
+	log "เสร็จแล้ว"
 }
 
 set_place() {
@@ -118,12 +164,19 @@ set_place() {
 	save_config
 	echo "บันทึกแล้ว"
 }
+
 set_pkg() {
-	local p
+	local p arr
 	read -rp "Package (หลายตัวคั่นด้วยเว้นวรรค, เว้นว่าง = com.roblox.client): " p
 	PKG="${p:-com.roblox.client}"
+	arr=($PKG)
+	if [ "${#arr[@]}" -gt "$MAX_PKGS" ]; then
+		echo "รองรับสูงสุด $MAX_PKGS ตัว ตั้งไว้ ${#arr[@]} ตัว ไม่ได้บันทึก"
+		PKG="$(load_config >/dev/null; echo "$PKG")"
+		return 1
+	fi
 	save_config
-	echo "บันทึกแล้ว"
+	echo "บันทึกแล้ว ($(pkg_count) ตัว)"
 }
 
 set_mode() {
@@ -158,6 +211,7 @@ show_menu() {
 	echo "Place ID : ${PLACE_ID:-ยังไม่ตั้ง}"
 	echo "Link Code: ${LINK_CODE:-ไม่มี (สาธารณะ)}"
 	echo "Package  : $PKG"
+	echo "Count    : $(pkg_count) จอ"
 	echo "Mode     : $LAUNCH_MODE"
 	if p="$(watcher_pid)"; then
 		echo "Auto join: เปิด (PID $p)"
@@ -166,8 +220,8 @@ show_menu() {
 	fi
 	echo
 	echo "1. ตั้ง Place ID / Link Code"
-	echo "2. ตั้ง package ของ Roblox (หลายตัวได้)"
-	echo "3. เข้าแมพตอนนี้ (ตัวแรกในรายการ)"
+	echo "2. ตั้ง package ของ Roblox (หลายตัวได้ สูงสุด $MAX_PKGS)"
+	echo "3. เข้าแมพทุกตัวในรายการ (จัดตารางให้ด้วย)"
 	echo "4. เปิด/ปิด auto join"
 	echo "5. ดู log"
 	echo "6. เลือกโหมดเปิดแอพ"
@@ -182,7 +236,7 @@ main() {
 		case "$c" in
 			1) set_place ;;
 			2) set_pkg ;;
-			3) join_place ;;
+			3) join_all ;;
 			4) toggle_watch ;;
 			5) show_log ;;
 			6) set_mode ;;
