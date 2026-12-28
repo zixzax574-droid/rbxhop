@@ -1,12 +1,12 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# place_join.sh: join actions, tiling, background watcher and menu
+# place_join.sh: join actions, staggered tiling, background watcher and menu
 
 SELF="$(readlink -f "$0")"
 DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
 
-JOIN_GAP=10     # seconds between joins when joining several packages
+JOIN_GAP=60     # default seconds to wait before opening the next window
 MAX_PKGS=10     # maximum windows supported
 
 # Count packages in PKG (space separated)
@@ -104,6 +104,7 @@ stop_watch() {
 	rm -f "$PID_FILE"
 	command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock
 }
+
 toggle_watch() {
 	if watcher_pid >/dev/null; then
 		stop_watch
@@ -112,7 +113,26 @@ toggle_watch() {
 	fi
 }
 
-# Open and tile every package in PKG, join each one, then tile again
+# Re-tile every package that currently has a window (skips the rest quietly)
+retile_all() {
+	bash "$DIR/open_resize.sh" --retile "$@" 2>&1 | grep -v "ไม่เจอ ข้าม"
+}
+
+# Wait until a package's window exists, then let it settle
+wait_for_window() {
+	local p="$1" t
+	for t in $(seq 1 30); do
+		if su -c "dumpsys activity activities | grep 'Task{' | grep -qF ':$p '" >/dev/null 2>&1; then
+			sleep 3
+			return 0
+		fi
+		sleep 1
+	done
+	log "รอหน้าต่าง $p ไม่เจอ (30 วินาที) ข้าม"
+	return 1
+}
+
+# Open one package at a time: join it, tile what is open, wait, then the next
 join_all() {
 	if [ -z "$PLACE_ID" ]; then
 		echo "ตั้ง Place ID ก่อน (กด 1)"
@@ -129,27 +149,41 @@ join_all() {
 		return 1
 	fi
 
-	if [ "$count" -ge 2 ]; then
-		log "1/3 เปิดและจัดตาราง $count จอ"
-		bash "$DIR/open_resize.sh" "$count" "${pkgs[@]}"
+	if watcher_pid >/dev/null; then
+		echo "auto join ยังเปิดอยู่ กด 4 ปิดก่อน เพื่อไม่ให้เข้าแมพซ้ำ"
+		return 1
 	fi
 
-	log "2/3 ส่ง join ไป place $PLACE_ID ($count ตัว)"
+	local gap
+	read -rp "รอกี่วินาทีต่อจอ (Enter = $JOIN_GAP): " gap
+	gap="${gap:-$JOIN_GAP}"
+	if ! [[ "$gap" =~ ^[0-9]+$ ]]; then
+		echo "ต้องเป็นตัวเลข"
+		return 1
+	fi
+
 	local i=0 p
 	for p in "${pkgs[@]}"; do
-		join_place "$p"
 		i=$(( i + 1 ))
-		[ "$i" -lt "$count" ] && sleep "$JOIN_GAP"
+		log "[$i/$count] เปิดและเข้าแมพ $p"
+		join_place "$p"
+		if [ "$count" -ge 2 ]; then
+			wait_for_window "$p"
+			retile_all "$count" "${pkgs[@]}"
+		fi
+		if [ "$i" -lt "$count" ]; then
+			log "รอ ${gap}s ก่อนเปิดจอถัดไป"
+			sleep "$gap"
+		fi
 	done
 
 	if [ "$count" -ge 2 ]; then
-		log "3/3 จัดตารางใหม่หลังเข้าแมพ"
 		sleep 5
-		bash "$DIR/open_resize.sh" --retile "$count" "${pkgs[@]}"
+		log "จัดตารางให้ครบทุกจอ"
+		retile_all "$count" "${pkgs[@]}"
 	fi
-	log "เสร็จแล้ว"
+	log "เสร็จแล้ว ทุกจอเข้าแมพ"
 }
-
 set_place() {
 	local id lc
 	read -rp "Place ID (ตัวเลข): " id
@@ -168,13 +202,13 @@ set_place() {
 set_pkg() {
 	local p arr
 	read -rp "Package (หลายตัวคั่นด้วยเว้นวรรค, เว้นว่าง = com.roblox.client): " p
-	PKG="${p:-com.roblox.client}"
-	arr=($PKG)
+	local new="${p:-com.roblox.client}"
+	arr=($new)
 	if [ "${#arr[@]}" -gt "$MAX_PKGS" ]; then
 		echo "รองรับสูงสุด $MAX_PKGS ตัว ตั้งไว้ ${#arr[@]} ตัว ไม่ได้บันทึก"
-		PKG="$(load_config >/dev/null; echo "$PKG")"
 		return 1
 	fi
+	PKG="$new"
 	save_config
 	echo "บันทึกแล้ว ($(pkg_count) ตัว)"
 }
@@ -221,7 +255,7 @@ show_menu() {
 	echo
 	echo "1. ตั้ง Place ID / Link Code"
 	echo "2. ตั้ง package ของ Roblox (หลายตัวได้ สูงสุด $MAX_PKGS)"
-	echo "3. เข้าแมพทุกตัวในรายการ (จัดตารางให้ด้วย)"
+	echo "3. เปิดทีละจอ เข้าแมพ จัดตาราง (รอระหว่างจอได้)"
 	echo "4. เปิด/ปิด auto join"
 	echo "5. ดู log"
 	echo "6. เลือกโหมดเปิดแอพ"
