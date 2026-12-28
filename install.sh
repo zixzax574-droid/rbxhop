@@ -4,7 +4,7 @@
 BASE_URL="https://raw.githubusercontent.com/zixzax574-droid/rbxhop/main"
 INSTALL_DIR="$HOME/place_join"
 BIN_DIR="$HOME/bin"
-FILES="place_core.sh place_join.sh"
+FILES="place_core.sh place_join.sh open_resize.sh"
 
 # Refuse to run outside Termux
 if [ ! -d /data/data/com.termux ]; then
