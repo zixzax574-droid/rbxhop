@@ -6,7 +6,6 @@ DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
 
-MAX_PKGS=10
 NEXT_JOIN_AT=0      # earliest time the next join may be sent (global throttle)
 RETILE_NEEDED=0     # set when windows changed and the grid should be redrawn
 read -ra PKGS <<< "$PKG"
@@ -239,7 +238,12 @@ supervisor_main() {
 	local p
 	for p in "${PKGS[@]}"; do init_pkg "$p"; done
 	while true; do
-		load_config
+		local before="$PKG"
+		load_config   # reloads settings and re-scans packages in auto mode
+		if [ "$before" != "$PKG" ]; then
+			log "รายการจอเปลี่ยนเป็น: $PKG"
+			RETILE_NEEDED=1
+		fi
 		read -ra PKGS <<< "$PKG"
 		for p in "${PKGS[@]}"; do
 			if [ -z "${ST[$p]:-}" ]; then init_pkg "$p"; fi
@@ -299,7 +303,7 @@ join_all() {
 	if watcher_pid >/dev/null; then echo "auto join ยังเปิดอยู่ กด 4 ปิดก่อน"; return 1; fi
 	if [ -z "$PLACE_ID" ]; then echo "ตั้ง Place ID ก่อน (กด 1)"; return 1; fi
 	local count=${#PKGS[@]}
-	if [ "$count" -eq 0 ]; then echo "ยังไม่มี package (กด 2)"; return 1; fi
+	if [ "$count" -eq 0 ]; then echo "ไม่พบ package (กด 2 หรือเช็ค root)"; return 1; fi
 	local gap i=0 p
 	read -rp "รอกี่วินาทีต่อจอ (Enter = 60): " gap
 	gap="${gap:-60}"
@@ -323,7 +327,6 @@ join_all() {
 	fi
 	log "เสร็จแล้ว"
 }
-
 set_place() {
 	local id lc
 	read -rp "Place ID (ตัวเลข): " id
@@ -335,24 +338,39 @@ set_place() {
 	save_config
 	echo "บันทึกแล้ว"
 }
-# Enter packages in slot order: first = slot 1
+
+# Enter = scan automatically. Or type packages in slot order to use manual mode.
 set_pkg() {
-	local new arr p
-	read -rp "Package (ลำดับที่พิมพ์ = ช่องที่ 1,2,...; เว้นว่าง = com.roblox.client): " new
-	new="${new:-com.roblox.client}"
-	arr=($new)
-	if [ "${#arr[@]}" -gt "$MAX_PKGS" ]; then
-		echo "รองรับสูงสุด $MAX_PKGS ช่อง ไม่ได้บันทึก"; return 1
-	fi
-	for p in "${arr[@]}"; do
-		if ! [[ "$p" =~ ^[a-zA-Z0-9._]+$ ]]; then
-			echo "ชื่อไม่ถูกต้อง: $p ไม่ได้บันทึก"; return 1
+	local new arr p found
+	read -rp "Package (Enter = ค้นหาอัตโนมัติ, หรือพิมพ์เองคั่นด้วยเว้นวรรค): " new
+	if [ -z "$new" ]; then
+		found="$(scan_packages)"
+		if [ -z "$found" ]; then
+			echo "ค้นหาไม่เจอ ตรวจว่ามี root และติดตั้ง Roblox แล้ว"
+			return 1
 		fi
-	done
-	PKG="${arr[*]}"
+		AUTO_PKG=1
+		PKG="$found"
+	else
+		arr=($new)
+		if [ "${#arr[@]}" -gt "$MAX_PKGS" ]; then
+			echo "รองรับสูงสุด $MAX_PKGS ช่อง ไม่ได้บันทึก"; return 1
+		fi
+		for p in "${arr[@]}"; do
+			if ! [[ "$p" =~ ^[a-zA-Z0-9._]+$ ]]; then
+				echo "ชื่อไม่ถูกต้อง: $p ไม่ได้บันทึก"; return 1
+			fi
+		done
+		AUTO_PKG=0
+		PKG="${arr[*]}"
+	fi
 	read -ra PKGS <<< "$PKG"
 	save_config
-	echo "บันทึกแล้ว ($(pkg_count) ช่อง)"
+	if [ "$AUTO_PKG" = 1 ]; then
+		echo "ค้นหาอัตโนมัติ พบ $(pkg_count) ช่อง: $PKG"
+	else
+		echo "กำหนดเอง บันทึกแล้ว ($(pkg_count) ช่อง)"
+	fi
 }
 
 set_mode() {
@@ -406,11 +424,13 @@ show_status() {
 
 show_menu() {
 	clear
+	local mode_txt="กำหนดเอง"
+	[ "$AUTO_PKG" = "1" ] && mode_txt="อัตโนมัติ"
 	echo "=== rbxhop ==="
 	echo "Place ID : ${PLACE_ID:-ยังไม่ตั้ง}"
 	echo "Link Code: ${LINK_CODE:-ไม่มี (สาธารณะ)}"
 	echo "Mode     : $LAUNCH_MODE"
-	echo "ช่อง     : $(pkg_count) จอ"
+	echo "รายการ   : $mode_txt ($(pkg_count) จอ)"
 	local i=0 p
 	for p in $PKG; do
 		i=$(( i + 1 ))
@@ -423,7 +443,7 @@ show_menu() {
 	fi
 	echo
 	echo "1. ตั้ง Place ID / Link Code"
-	echo "2. ตั้งรายการ package (ลำดับ = ช่อง)"
+	echo "2. ค้นหา/ตั้งรายการ package (Enter = อัตโนมัติ)"
 	echo "3. เปิดทีละจอ + จัดช่อง (ทำตอน auto ปิด)"
 	echo "4. เปิด/ปิด auto join"
 	echo "5. ดู log"
