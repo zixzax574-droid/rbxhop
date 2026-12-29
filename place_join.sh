@@ -1,34 +1,36 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# place_join.sh: join actions, staggered tiling, background watcher and menu
+# place_join.sh: menu, slot tiling and the health supervisor
 
 SELF="$(readlink -f "$0")"
 DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
 
-JOIN_GAP=60     # default seconds to wait before opening the next window
-MAX_PKGS=10     # maximum windows supported
+MAX_PKGS=10
+NEXT_JOIN_AT=0      # earliest time the next join may be sent (global throttle)
+RETILE_NEEDED=0     # set when windows changed and the grid should be redrawn
+read -ra PKGS <<< "$PKG"
 
-# Count packages in PKG (space separated)
+# Per-slot runtime state, kept in memory by the supervisor
+# ST: NEED (waiting to join) | JOINING (join sent, verifying) | IN_GAME | GIVEUP
+declare -A ST FAILS NEXT_TRY JOIN_TS FLAT CPU_PREV PID_PREV
+
 pkg_count() {
-	local arr=($PKG)
-	echo "${#arr[@]}"
+	local a=($PKG)
+	echo "${#a[@]}"
 }
 
-# Build the deep link from PLACE_ID and LINK_CODE
 build_url() {
 	local url="roblox://placeId=$PLACE_ID"
 	[ -n "$LINK_CODE" ] && url="$url&linkCode=$LINK_CODE"
 	echo "$url"
 }
 
-# Send the join request to one package (default: first in PKG)
+# Send the join deep link to one package using the chosen launch mode
 join_place() {
-	[ -z "$PLACE_ID" ] && { echo "ยังไม่ตั้ง Place ID"; return 1; }
-	local pkg="${1:-${PKG%% *}}"
-	local url ok=1
+	local pkg="$1" url ok=1
+	[ -z "$PLACE_ID" ] && { log "ยังไม่ตั้ง Place ID"; return 1; }
 	url="$(build_url)"
-
 	case "$LAUNCH_MODE" in
 		direct)
 			am start -a android.intent.action.VIEW -d "$url" -p "$pkg" >/dev/null 2>&1 && ok=0 ;;
@@ -41,9 +43,8 @@ join_place() {
 		floating)
 			su -c "am start --windowingMode 5 -a android.intent.action.VIEW -d '$url' -p $pkg" >/dev/null 2>&1 && ok=0 ;;
 		*)
-			echo "LAUNCH_MODE ไม่รู้จัก: $LAUNCH_MODE"; return 1 ;;
+			log "LAUNCH_MODE ไม่รู้จัก: $LAUNCH_MODE"; return 1 ;;
 	esac
-
 	if [ "$ok" -eq 0 ]; then
 		log "ส่ง join ไป place $PLACE_ID ผ่าน $pkg ($LAUNCH_MODE)"
 		return 0
@@ -52,48 +53,219 @@ join_place() {
 	return 1
 }
 
-# Watch every package in PKG and join each one when it starts fresh
-watch_loop() {
-	log "watcher เริ่ม PKG=[$PKG] POLL=${POLL}s DELAY=${DELAY}s MODE=$LAUNCH_MODE"
-	local p
-	declare -A seen
-	for p in $PKG; do
-		seen[$p]=0
-		is_running "$p" && seen[$p]=1
-	done
+# Redraw the grid for the given packages (skips windows that are not open)
+retile_all() {
+	bash "$DIR/open_resize.sh" --retile "$@" 2>&1 | grep -v "ไม่เจอ ข้าม"
+}
 
-	while true; do
-		load_config   # pick up config changes made in the menu
-		for p in $PKG; do
-			if is_running "$p"; then
-				if [ "${seen[$p]:-0}" -eq 0 ]; then
-					log "พบ $p เปิดใหม่ รอ ${DELAY}s ให้โหลด"
-					sleep "$DELAY"
-					is_running "$p" && join_place "$p"
-					seen[$p]=1
-				fi
-			else
-				seen[$p]=0
-			fi
-		done
-		sleep "$POLL"
+# Seconds to wait before retrying a slot after its n-th failure
+cooldown_for() {
+	local n=$1 w
+	w=$(( COOLDOWN_BASE << (n - 1) ))
+	[ "$w" -gt "$COOLDOWN_MAX" ] && w=$COOLDOWN_MAX
+	echo "$w"
+}
+
+# First state for a slot, based on whether its process is already running
+init_pkg() {
+	local p=$1 now pid
+	now=$(date +%s)
+	FAILS[$p]=0; FLAT[$p]=0; CPU_PREV[$p]=""; PID_PREV[$p]=""
+	pid="$(pid_of "$p")"
+	if [ -n "$pid" ]; then
+		# already running: verify it, do not send a join over it
+		ST[$p]=JOINING
+		JOIN_TS[$p]=$(( now - JOIN_GRACE ))
+		PID_PREV[$p]=$pid
+		log "$p ทำงานอยู่แล้ว (PID $pid) ตรวจต่อ ไม่ส่ง join ซ้ำ"
+	else
+		ST[$p]=NEED
+		NEXT_TRY[$p]=$now
+		log "$p ยังไม่เปิด จะเข้าแมพตามคิว"
+	fi
+}
+
+# Check one slot: is it alive, and is its CPU moving
+check_pkg() {
+	local p=$1 now=$2 pid ticks prev delta
+	local active=0 measured=0
+	pid="$(pid_of "$p")"
+
+	if [ -z "$pid" ]; then
+		FLAT[$p]=0; CPU_PREV[$p]=""; PID_PREV[$p]=""
+		case "${ST[$p]}" in
+			JOINING)
+				# a freshly launched app may still be creating its process
+				if (( now - ${JOIN_TS[$p]} < JOIN_GRACE )); then return 0; fi
+				FAILS[$p]=$(( ${FAILS[$p]:-0} + 1 ))
+				log "$p ปิดก่อนเข้าแมพสำเร็จ (ล้มเหลวครั้งที่ ${FAILS[$p]})"
+				if [ "${FAILS[$p]}" -ge "$MAX_RETRY" ]; then
+					ST[$p]=GIVEUP
+					log "GIVEUP $p: ล้มเหลว $MAX_RETRY ครั้ง (กด 4 แล้วเปิดใหม่เพื่อเริ่มนับใหม่)"
+				else
+					ST[$p]=NEED
+					NEXT_TRY[$p]=$(( now + $(cooldown_for "${FAILS[$p]}") ))
+				fi ;;
+			IN_GAME)
+				log "$p ปิดไป จะเข้าแมพใหม่"
+				ST[$p]=NEED; NEXT_TRY[$p]=$now ;;
+		esac
+		return 0
+	fi
+
+	# a new process appeared: reset counters, and if we were waiting, wait DELAY first
+	if [ "${PID_PREV[$p]:-}" != "$pid" ]; then
+		PID_PREV[$p]=$pid; CPU_PREV[$p]=""; FLAT[$p]=0
+		if [ "${ST[$p]}" = NEED ]; then
+			NEXT_TRY[$p]=$(( now + DELAY ))
+			log "$p เปิดแล้ว (PID $pid) รอ ${DELAY}s ก่อนส่ง join"
+		fi
+	fi
+
+	ticks="$(cpu_ticks "$pid")"
+	prev="${CPU_PREV[$p]:-}"
+	if [ -n "$ticks" ] && [ -n "$prev" ]; then
+		measured=1
+		delta=$(( ticks - prev ))
+		[ "$delta" -ge "$MIN_TICKS" ] && active=1
+	fi
+	[ -n "$ticks" ] && CPU_PREV[$p]=$ticks
+
+	# while a join is still loading, do not count flat CPU as stuck
+	if [ "${ST[$p]}" = JOINING ] && (( now - ${JOIN_TS[$p]} < JOIN_GRACE )); then
+		FLAT[$p]=0
+		return 0
+	fi
+
+	if [ "$measured" -eq 1 ]; then
+		if [ "$active" -eq 1 ]; then
+			FLAT[$p]=0
+		else
+			FLAT[$p]=$(( ${FLAT[$p]:-0} + 1 ))
+		fi
+	fi
+
+	if [ "${ST[$p]}" = JOINING ] && [ "$active" -eq 1 ]; then
+		ST[$p]=IN_GAME; FAILS[$p]=0
+		log "$p อยู่ในแมพแล้ว (CPU ขยับ)"
+	fi
+
+	if { [ "${ST[$p]}" = IN_GAME ] || [ "${ST[$p]}" = JOINING ]; } && [ "${FLAT[$p]:-0}" -ge "$STUCK_CHECKS" ]; then
+		recover_stuck "$p" "$pid" "$now"
+	fi
+}
+# Force-stop a stuck slot, schedule a rejoin after cooldown
+recover_stuck() {
+	local p=$1 pid=$2 now=$3 wait
+	log "STUCK $p: CPU ไม่ขยับ ${FLAT[$p]} รอบ รีเซ็ตแอป"
+	{
+		echo "time $(date '+%H:%M:%S')  pkg $p  pid $pid"
+		su -c "dumpsys activity activities | grep -i '$p' | head -40" 2>/dev/null
+	} > "$DEBUG_DIR/$p.txt"
+	su -c "am force-stop $p" >/dev/null 2>&1
+	FLAT[$p]=0; CPU_PREV[$p]=""; PID_PREV[$p]=""
+	FAILS[$p]=$(( ${FAILS[$p]:-0} + 1 ))
+	if [ "${FAILS[$p]}" -ge "$MAX_RETRY" ]; then
+		ST[$p]=GIVEUP
+		log "GIVEUP $p: รีเซ็ตแล้วยังค้าง $MAX_RETRY ครั้ง"
+		return 0
+	fi
+	wait=$(cooldown_for "${FAILS[$p]}")
+	ST[$p]=NEED
+	NEXT_TRY[$p]=$(( now + wait ))
+	RETILE_NEEDED=1
+	log "$p จะเข้าแมพใหม่ใน ${wait}s (ครั้งที่ ${FAILS[$p]})"
+}
+
+# Send one join and start verifying that slot
+try_join() {
+	local p=$1 now=$2
+	if join_place "$p"; then
+		ST[$p]=JOINING; JOIN_TS[$p]=$now
+		FLAT[$p]=0; CPU_PREV[$p]=""; PID_PREV[$p]=""
+	else
+		FAILS[$p]=$(( ${FAILS[$p]:-0} + 1 ))
+		if [ "${FAILS[$p]}" -ge "$MAX_RETRY" ]; then
+			ST[$p]=GIVEUP
+			log "GIVEUP $p: ส่ง join ล้มเหลว $MAX_RETRY ครั้ง"
+		else
+			NEXT_TRY[$p]=$(( now + $(cooldown_for "${FAILS[$p]}") ))
+		fi
+	fi
+	NEXT_JOIN_AT=$(( now + JOIN_SPACING + RANDOM % (JITTER + 1) ))
+	RETILE_NEEDED=1
+}
+
+# One health pass over all slots, then at most one join
+supervise_tick() {
+	local now p
+	now=$(date +%s)
+	for p in "${PKGS[@]}"; do
+		if [ -z "${ST[$p]:-}" ]; then init_pkg "$p"; fi
+		if [ "${ST[$p]}" = GIVEUP ]; then continue; fi
+		check_pkg "$p" "$now"
+	done
+	if [ "$now" -lt "$NEXT_JOIN_AT" ]; then return 0; fi
+	for p in "${PKGS[@]}"; do
+		if [ "${ST[$p]}" = NEED ] && [ "$now" -ge "${NEXT_TRY[$p]:-0}" ]; then
+			try_join "$p" "$now"
+			return 0
+		fi
 	done
 }
 
-# Start the background watcher with nohup
-start_watch() {
-	[ -z "$PLACE_ID" ] && { echo "ตั้ง Place ID ก่อน"; return 1; }
-	if watcher_pid >/dev/null; then
-		echo "auto join รันอยู่แล้ว"
-		return 0
+# Write the per-slot status file for menu 7
+write_status() {
+	local i=0 p n t
+	{
+		echo "อัปเดต $(date '+%H:%M:%S')"
+		for p in "${PKGS[@]}"; do
+			i=$(( i + 1 ))
+			n=${NEXT_TRY[$p]:-0}
+			t="-"
+			if [ "$n" -gt 0 ]; then t="$(date -d "@$n" '+%H:%M:%S' 2>/dev/null)"; fi
+			echo "ช่อง $i  $p  ${ST[$p]:-?}  ล้มเหลว ${FAILS[$p]:-0}  ถึงคิว $t"
+		done
+	} > "$STATUS_FILE"
+}
+
+# Background loop started by menu 4 (run with --watch)
+supervisor_main() {
+	if ! su -c id 2>/dev/null | grep -q 'uid=0'; then
+		log "ไม่ได้สิทธิ์ root (su) auto join ปิดตัวเอง"
+		exit 1
 	fi
+	log "supervisor เริ่ม ช่อง=[$PKG] ตรวจทุก ${CHECK_INTERVAL}s MODE=$LAUNCH_MODE"
+	local p
+	for p in "${PKGS[@]}"; do init_pkg "$p"; done
+	while true; do
+		load_config
+		read -ra PKGS <<< "$PKG"
+		for p in "${PKGS[@]}"; do
+			if [ -z "${ST[$p]:-}" ]; then init_pkg "$p"; fi
+		done
+		supervise_tick
+		write_status
+		if [ "$RETILE_NEEDED" -eq 1 ]; then
+			RETILE_NEEDED=0
+			if [ "${#PKGS[@]}" -ge 2 ]; then
+				sleep 20
+				retile_all "${#PKGS[@]}" "${PKGS[@]}"
+			fi
+		fi
+		sleep "$CHECK_INTERVAL"
+	done
+}
+
+start_watch() {
+	if [ -z "$PLACE_ID" ]; then echo "ตั้ง Place ID ก่อน (กด 1)"; return 1; fi
+	if watcher_pid >/dev/null; then echo "auto join รันอยู่แล้ว"; return 0; fi
 	command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 	nohup bash "$SELF" --watch >> "$LOG_FILE" 2>&1 &
 	echo $! > "$PID_FILE"
 	echo "เปิด auto join แล้ว PID $!"
 }
 
-# Stop the background watcher
 stop_watch() {
 	local p
 	if p="$(watcher_pid)"; then
@@ -106,19 +278,9 @@ stop_watch() {
 }
 
 toggle_watch() {
-	if watcher_pid >/dev/null; then
-		stop_watch
-	else
-		start_watch
-	fi
+	if watcher_pid >/dev/null; then stop_watch; else start_watch; fi
 }
 
-# Re-tile every package that currently has a window (skips the rest quietly)
-retile_all() {
-	bash "$DIR/open_resize.sh" --retile "$@" 2>&1 | grep -v "ไม่เจอ ข้าม"
-}
-
-# Wait until a package's window exists, then let it settle
 wait_for_window() {
 	local p="$1" t
 	for t in $(seq 1 30); do
@@ -128,69 +290,44 @@ wait_for_window() {
 		fi
 		sleep 1
 	done
-	log "รอหน้าต่าง $p ไม่เจอ (30 วินาที) ข้าม"
+	log "รอหน้าต่าง $p ไม่เจอ ข้าม"
 	return 1
 }
 
-# Open one package at a time: join it, tile what is open, wait, then the next
+# One-time staggered open (menu 3). Refuses while auto join is running.
 join_all() {
-	if [ -z "$PLACE_ID" ]; then
-		echo "ตั้ง Place ID ก่อน (กด 1)"
-		return 1
-	fi
-	local pkgs=($PKG)
-	local count=${#pkgs[@]}
-	if [ "$count" -eq 0 ]; then
-		echo "ยังไม่มี package (กด 2)"
-		return 1
-	fi
-	if [ "$count" -gt "$MAX_PKGS" ]; then
-		echo "รองรับสูงสุด $MAX_PKGS จอ ตอนนี้ตั้งไว้ $count"
-		return 1
-	fi
-
-	if watcher_pid >/dev/null; then
-		echo "auto join ยังเปิดอยู่ กด 4 ปิดก่อน เพื่อไม่ให้เข้าแมพซ้ำ"
-		return 1
-	fi
-
-	local gap
-	read -rp "รอกี่วินาทีต่อจอ (Enter = $JOIN_GAP): " gap
-	gap="${gap:-$JOIN_GAP}"
-	if ! [[ "$gap" =~ ^[0-9]+$ ]]; then
-		echo "ต้องเป็นตัวเลข"
-		return 1
-	fi
-
-	local i=0 p
-	for p in "${pkgs[@]}"; do
+	if watcher_pid >/dev/null; then echo "auto join ยังเปิดอยู่ กด 4 ปิดก่อน"; return 1; fi
+	if [ -z "$PLACE_ID" ]; then echo "ตั้ง Place ID ก่อน (กด 1)"; return 1; fi
+	local count=${#PKGS[@]}
+	if [ "$count" -eq 0 ]; then echo "ยังไม่มี package (กด 2)"; return 1; fi
+	local gap i=0 p
+	read -rp "รอกี่วินาทีต่อจอ (Enter = 60): " gap
+	gap="${gap:-60}"
+	if ! [[ "$gap" =~ ^[0-9]+$ ]]; then echo "ต้องเป็นตัวเลข"; return 1; fi
+	for p in "${PKGS[@]}"; do
 		i=$(( i + 1 ))
-		log "[$i/$count] เปิดและเข้าแมพ $p"
+		log "[$i/$count] เข้าแมพ $p"
 		join_place "$p"
 		if [ "$count" -ge 2 ]; then
 			wait_for_window "$p"
-			retile_all "$count" "${pkgs[@]}"
+			retile_all "$count" "${PKGS[@]}"
 		fi
 		if [ "$i" -lt "$count" ]; then
-			log "รอ ${gap}s ก่อนเปิดจอถัดไป"
+			log "รอ ${gap}s ก่อนจอถัดไป"
 			sleep "$gap"
 		fi
 	done
-
 	if [ "$count" -ge 2 ]; then
 		sleep 5
-		log "จัดตารางให้ครบทุกจอ"
-		retile_all "$count" "${pkgs[@]}"
+		retile_all "$count" "${PKGS[@]}"
 	fi
-	log "เสร็จแล้ว ทุกจอเข้าแมพ"
+	log "เสร็จแล้ว"
 }
+
 set_place() {
 	local id lc
 	read -rp "Place ID (ตัวเลข): " id
-	if ! [[ "$id" =~ ^[0-9]+$ ]]; then
-		echo "Place ID ต้องเป็นตัวเลขล้วน"
-		return 1
-	fi
+	if ! [[ "$id" =~ ^[0-9]+$ ]]; then echo "Place ID ต้องเป็นตัวเลขล้วน"; return 1; fi
 	read -rp "Link Code (เว้นว่างถ้าเป็นแมพสาธารณะ): " lc
 	lc="${lc//[ &]/}"
 	PLACE_ID="$id"
@@ -198,19 +335,24 @@ set_place() {
 	save_config
 	echo "บันทึกแล้ว"
 }
-
+# Enter packages in slot order: first = slot 1
 set_pkg() {
-	local p arr
-	read -rp "Package (หลายตัวคั่นด้วยเว้นวรรค, เว้นว่าง = com.roblox.client): " p
-	local new="${p:-com.roblox.client}"
+	local new arr p
+	read -rp "Package (ลำดับที่พิมพ์ = ช่องที่ 1,2,...; เว้นว่าง = com.roblox.client): " new
+	new="${new:-com.roblox.client}"
 	arr=($new)
 	if [ "${#arr[@]}" -gt "$MAX_PKGS" ]; then
-		echo "รองรับสูงสุด $MAX_PKGS ตัว ตั้งไว้ ${#arr[@]} ตัว ไม่ได้บันทึก"
-		return 1
+		echo "รองรับสูงสุด $MAX_PKGS ช่อง ไม่ได้บันทึก"; return 1
 	fi
-	PKG="$new"
+	for p in "${arr[@]}"; do
+		if ! [[ "$p" =~ ^[a-zA-Z0-9._]+$ ]]; then
+			echo "ชื่อไม่ถูกต้อง: $p ไม่ได้บันทึก"; return 1
+		fi
+	done
+	PKG="${arr[*]}"
+	read -ra PKGS <<< "$PKG"
 	save_config
-	echo "บันทึกแล้ว ($(pkg_count) ตัว)"
+	echo "บันทึกแล้ว ($(pkg_count) ช่อง)"
 }
 
 set_mode() {
@@ -231,34 +373,63 @@ set_mode() {
 	echo "ตั้งโหมดเป็น $LAUNCH_MODE แล้ว"
 }
 
-show_log() {
-	if [ -s "$LOG_FILE" ]; then
-		tail -n 40 "$LOG_FILE"
+# Ask for a number in a range, Enter keeps the current value (prompt goes to stderr)
+ask_num() {
+	local label="$1" cur="$2" min="$3" max="$4" v
+	read -rp "$label [$cur] (ช่วง $min-$max, Enter = เดิม): " v
+	v="${v:-$cur}"
+	if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$min" ] && [ "$v" -le "$max" ]; then
+		echo "$v"
 	else
-		echo "ยังไม่มี log"
+		echo "$cur"
 	fi
+}
+
+set_settings() {
+	DELAY=$(ask_num "รอหลังหน้าต่างขึ้น (วินาที)" "$DELAY" 0 300)
+	CHECK_INTERVAL=$(ask_num "ความถี่ตรวจ (วินาที)" "$CHECK_INTERVAL" 15 600)
+	STUCK_CHECKS=$(ask_num "จำนวนรอบ CPU นิ่งก่อนรีเซ็ต" "$STUCK_CHECKS" 2 20)
+	JOIN_SPACING=$(ask_num "ระยะห่างระหว่าง join (วินาที)" "$JOIN_SPACING" 10 900)
+	JITTER=$(ask_num "สุ่มเพิ่มสูงสุด (วินาที)" "$JITTER" 0 120)
+	MAX_RETRY=$(ask_num "ล้มเหลวสูงสุดต่อช่องก่อนหยุด" "$MAX_RETRY" 1 10)
+	save_config
+	echo "บันทึกแล้ว (มีผลในรอบตรวจถัดไป)"
+}
+
+show_log() {
+	if [ -s "$LOG_FILE" ]; then tail -n 40 "$LOG_FILE"; else echo "ยังไม่มี log"; fi
+}
+
+show_status() {
+	if [ -s "$STATUS_FILE" ]; then cat "$STATUS_FILE"; else echo "ยังไม่มีข้อมูล (เปิด auto join ก่อน รอ 1 รอบ)"; fi
 }
 
 show_menu() {
 	clear
-	echo "=== Place Join ==="
+	echo "=== rbxhop ==="
 	echo "Place ID : ${PLACE_ID:-ยังไม่ตั้ง}"
 	echo "Link Code: ${LINK_CODE:-ไม่มี (สาธารณะ)}"
-	echo "Package  : $PKG"
-	echo "Count    : $(pkg_count) จอ"
 	echo "Mode     : $LAUNCH_MODE"
-	if p="$(watcher_pid)"; then
-		echo "Auto join: เปิด (PID $p)"
+	echo "ช่อง     : $(pkg_count) จอ"
+	local i=0 p
+	for p in $PKG; do
+		i=$(( i + 1 ))
+		echo "  $i. $p"
+	done
+	if watcher_pid >/dev/null; then
+		echo "Auto join: เปิด (ตรวจทุก ${CHECK_INTERVAL}s)"
 	else
 		echo "Auto join: ปิด"
 	fi
 	echo
 	echo "1. ตั้ง Place ID / Link Code"
-	echo "2. ตั้ง package ของ Roblox (หลายตัวได้ สูงสุด $MAX_PKGS)"
-	echo "3. เปิดทีละจอ เข้าแมพ จัดตาราง (รอระหว่างจอได้)"
+	echo "2. ตั้งรายการ package (ลำดับ = ช่อง)"
+	echo "3. เปิดทีละจอ + จัดช่อง (ทำตอน auto ปิด)"
 	echo "4. เปิด/ปิด auto join"
 	echo "5. ดู log"
 	echo "6. เลือกโหมดเปิดแอพ"
+	echo "7. ดูสถานะแต่ละช่อง"
+	echo "8. ตั้งค่า auto join"
 	echo "0. ออก"
 }
 
@@ -274,6 +445,8 @@ main() {
 			4) toggle_watch ;;
 			5) show_log ;;
 			6) set_mode ;;
+			7) show_status ;;
+			8) set_settings ;;
 			0) exit 0 ;;
 			*) echo "ไม่รู้จักตัวเลือกนี้" ;;
 		esac
@@ -283,8 +456,9 @@ main() {
 
 # ===== entry =====
 load_config
+read -ra PKGS <<< "$PKG"
 if [ "${1:-}" = "--watch" ]; then
-	watch_loop
+	supervisor_main
 else
 	main
 fi
