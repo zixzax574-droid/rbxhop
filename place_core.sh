@@ -8,7 +8,8 @@ LOG_FILE="$CONF_DIR/watch.log"
 STATUS_FILE="$CONF_DIR/status"
 DEBUG_DIR="$CONF_DIR/debug"
 mkdir -p "$CONF_DIR" "$DEBUG_DIR"
-
+su() { command su "$@" </dev/null; }
+export -f su
 # user settings, saved to the config file
 PLACE_ID=""
 LINK_CODE=""
