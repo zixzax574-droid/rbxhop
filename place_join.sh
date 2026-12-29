@@ -5,7 +5,7 @@ SELF="$(readlink -f "$0")"
 DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
-
+stty sane 2>/dev/null
 NEXT_JOIN_AT=0      # earliest time the next join may be sent (global throttle)
 RETILE_NEEDED=0     # set when windows changed and the grid should be redrawn
 read -ra PKGS <<< "$PKG"
