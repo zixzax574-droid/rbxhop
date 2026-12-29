@@ -1,16 +1,32 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# place_join.sh: menu, slot tiling and the health supervisor
+# place_join.sh: menu, staggered open, tiling and the health supervisor
 
 SELF="$(readlink -f "$0")"
 DIR="$(dirname "$SELF")"
 # shellcheck source=/dev/null
 . "$DIR/place_core.sh"
-stty sane 2>/dev/null
-NEXT_JOIN_AT=0      # earliest time the next join may be sent (global throttle)
+
+# ===== terminal safety =====
+# Save the terminal mode once and restore it on every exit,
+# so a child process can never leave the screen in a broken state.
+if [ -t 0 ]; then
+	SAVED_TTY="$(stty -g 2>/dev/null)"
+	restore_tty() { [ -n "$SAVED_TTY" ] && stty "$SAVED_TTY" 2>/dev/null; }
+	trap restore_tty EXIT
+	stty sane 2>/dev/null
+fi
+
+# Clear the screen with escape codes, not the clear command
+cls() {
+	printf '\033[H\033[2J'
+}
+
+# ===== runtime state =====
+NEXT_JOIN_AT=0      # earliest time the next join may be sent
 RETILE_NEEDED=0     # set when windows changed and the grid should be redrawn
 read -ra PKGS <<< "$PKG"
 
-# Per-slot runtime state, kept in memory by the supervisor
+# Per-slot state kept by the supervisor
 # ST: NEED (waiting to join) | JOINING (join sent, verifying) | IN_GAME | GIVEUP
 declare -A ST FAILS NEXT_TRY JOIN_TS FLAT CPU_PREV PID_PREV
 
@@ -111,7 +127,7 @@ check_pkg() {
 		esac
 		return 0
 	fi
-
+	
 	# a new process appeared: reset counters, and if we were waiting, wait DELAY first
 	if [ "${PID_PREV[$p]:-}" != "$pid" ]; then
 		PID_PREV[$p]=$pid; CPU_PREV[$p]=""; FLAT[$p]=0
@@ -153,6 +169,7 @@ check_pkg() {
 		recover_stuck "$p" "$pid" "$now"
 	fi
 }
+
 # Force-stop a stuck slot, schedule a rejoin after cooldown
 recover_stuck() {
 	local p=$1 pid=$2 now=$3 wait
@@ -228,7 +245,7 @@ write_status() {
 	} > "$STATUS_FILE"
 }
 
-# Background loop started by menu 4 (run with --watch)
+# ===== background supervisor (menu 4 starts it with --watch) =====
 supervisor_main() {
 	if ! su -c id 2>/dev/null | grep -q 'uid=0'; then
 		log "ไม่ได้สิทธิ์ root (su) auto join ปิดตัวเอง"
@@ -261,15 +278,15 @@ supervisor_main() {
 	done
 }
 
+# Start the watcher detached from the terminal: no stdin, output to log only
 start_watch() {
 	if [ -z "$PLACE_ID" ]; then echo "ตั้ง Place ID ก่อน (กด 1)"; return 1; fi
 	if watcher_pid >/dev/null; then echo "auto join รันอยู่แล้ว"; return 0; fi
 	command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
-	nohup bash "$SELF" --watch >> "$LOG_FILE" 2>&1 &
+	nohup bash "$SELF" --watch </dev/null >>"$LOG_FILE" 2>&1 &
 	echo $! > "$PID_FILE"
 	echo "เปิด auto join แล้ว PID $!"
 }
-
 stop_watch() {
 	local p
 	if p="$(watcher_pid)"; then
@@ -305,7 +322,7 @@ join_all() {
 	local count=${#PKGS[@]}
 	if [ "$count" -eq 0 ]; then echo "ไม่พบ package (กด 2 หรือเช็ค root)"; return 1; fi
 	local gap i=0 p
-	read -rp "รอกี่วินาทีต่อจอ (Enter = 60): " gap
+	read -r -p "รอกี่วินาทีต่อจอ (Enter = 60): " gap
 	gap="${gap:-60}"
 	if ! [[ "$gap" =~ ^[0-9]+$ ]]; then echo "ต้องเป็นตัวเลข"; return 1; fi
 	for p in "${PKGS[@]}"; do
@@ -327,11 +344,13 @@ join_all() {
 	fi
 	log "เสร็จแล้ว"
 }
+
+# ===== settings =====
 set_place() {
 	local id lc
-	read -rp "Place ID (ตัวเลข): " id
+	read -r -p "Place ID (ตัวเลข): " id
 	if ! [[ "$id" =~ ^[0-9]+$ ]]; then echo "Place ID ต้องเป็นตัวเลขล้วน"; return 1; fi
-	read -rp "Link Code (เว้นว่างถ้าเป็นแมพสาธารณะ): " lc
+	read -r -p "Link Code (เว้นว่างถ้าเป็นแมพสาธารณะ): " lc
 	lc="${lc//[ &]/}"
 	PLACE_ID="$id"
 	LINK_CODE="$lc"
@@ -342,7 +361,7 @@ set_place() {
 # Enter = scan automatically. Or type packages in slot order to use manual mode.
 set_pkg() {
 	local new arr p found
-	read -rp "Package (Enter = ค้นหาอัตโนมัติ, หรือพิมพ์เองคั่นด้วยเว้นวรรค): " new
+	read -r -p "Package (Enter = ค้นหาอัตโนมัติ, หรือพิมพ์เองคั่นด้วยเว้นวรรค): " new
 	if [ -z "$new" ]; then
 		found="$(scan_packages)"
 		if [ -z "$found" ]; then
@@ -379,7 +398,7 @@ set_mode() {
 	echo "3) monkey    เปิดแอพก่อนแล้วค่อย join"
 	echo "4) floating  หน้าต่างลอย (freeform)"
 	local m
-	read -rp "เลือกโหมด: " m
+	read -r -p "เลือกโหมด: " m
 	case "$m" in
 		1) LAUNCH_MODE="direct" ;;
 		2) LAUNCH_MODE="root" ;;
@@ -391,10 +410,10 @@ set_mode() {
 	echo "ตั้งโหมดเป็น $LAUNCH_MODE แล้ว"
 }
 
-# Ask for a number in a range, Enter keeps the current value (prompt goes to stderr)
+# Ask for a number in a range, Enter keeps the current value
 ask_num() {
 	local label="$1" cur="$2" min="$3" max="$4" v
-	read -rp "$label [$cur] (ช่วง $min-$max, Enter = เดิม): " v
+	read -r -p "$label [$cur] (ช่วง $min-$max, Enter = เดิม): " v >&2
 	v="${v:-$cur}"
 	if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$min" ] && [ "$v" -le "$max" ]; then
 		echo "$v"
@@ -414,6 +433,9 @@ set_settings() {
 	echo "บันทึกแล้ว (มีผลในรอบตรวจถัดไป)"
 }
 
+set_mode_placeholder() { :; }
+
+# ===== menu =====
 show_log() {
 	if [ -s "$LOG_FILE" ]; then tail -n 40 "$LOG_FILE"; else echo "ยังไม่มี log"; fi
 }
@@ -423,7 +445,7 @@ show_status() {
 }
 
 show_menu() {
-	clear
+	cls
 	local mode_txt="กำหนดเอง"
 	[ "$AUTO_PKG" = "1" ] && mode_txt="อัตโนมัติ"
 	echo "=== rbxhop ==="
@@ -453,11 +475,12 @@ show_menu() {
 	echo "0. ออก"
 }
 
+
 main() {
 	while true; do
 		show_menu
 		local c
-		read -rp "เลือก: " c
+		read -r -p "เลือก: " c
 		case "$c" in
 			1) set_place ;;
 			2) set_pkg ;;
@@ -470,7 +493,7 @@ main() {
 			0) exit 0 ;;
 			*) echo "ไม่รู้จักตัวเลือกนี้" ;;
 		esac
-		read -rp "กด Enter..." _
+		read -r -p "กด Enter..." _
 	done
 }
 
